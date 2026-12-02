@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 
 from . import detect as _detect
 from . import docx_anon, xlsx_anon
-from .detect import CATEGORIES, Entity, CATEGORY_LABELS, detect_entities
+from .detect import CATEGORIES, Entity, CATEGORY_LABELS, ORGANIZATION, detect_entities
+from .lexicon import LexiconStore
 from .mapping import (
     MODE_MASK,
     MODE_PSEUDONYM,
@@ -46,6 +47,18 @@ _session_order: list[str] = []
 def _store() -> MappingStore:
     """Une nouvelle instance par appel pointe vers le même répertoire : ok."""
     return MappingStore(get_data_dir())
+
+
+def _lexicon() -> LexiconStore:
+    return LexiconStore(get_data_dir())
+
+
+def _lexicon_keys() -> tuple[set[str], str | None]:
+    """Clés du lexique global ; None si le lexique est illisible (warning)."""
+    try:
+        return {entry["key"] for entry in _lexicon().all_entries()}, None
+    except RuntimeError as exc:
+        return set(), str(exc)
 
 
 def _register_session(session: dict) -> str:
@@ -146,9 +159,17 @@ async def upload(file: UploadFile = File(...)) -> dict:
     except RuntimeError as exc:
         mapping_warning = str(exc)
         mapping = Mapping()
+
+    # Lexique mémoire global : les entités déjà ignorées par l'utilisateur
+    # sont automatiquement décochées sur TOUS les documents.
+    lexicon_keys, lexicon_warning = _lexicon_keys()
     entity_items: list[dict] = []
+    lexicon_ignored = 0
     for entity in entities:
         suggested = mapping.get_or_assign(entity)
+        in_lexicon = entity.key in lexicon_keys
+        if in_lexicon:
+            lexicon_ignored += 1
         entity_items.append(
             {
                 "value": entity.value,
@@ -156,7 +177,8 @@ async def upload(file: UploadFile = File(...)) -> dict:
                 "label": CATEGORY_LABELS.get(entity.category, entity.category),
                 "pseudonym": suggested,
                 "key": entity.key,
-                "action": "anonymize",
+                "action": "ignore" if in_lexicon else "anonymize",
+                "in_lexicon": in_lexicon,
             }
         )
     _store().save(file_hash, mapping, name)
@@ -180,6 +202,8 @@ async def upload(file: UploadFile = File(...)) -> dict:
         "entities": entity_items,
         "nlp_status": _detect.ner_status,
         "mapping_warning": mapping_warning,
+        "lexicon_warning": lexicon_warning,
+        "lexicon_ignored": lexicon_ignored,
         "xlsx_media_warning": xlsx_media_warning,
         "mapping_restored": len(mapping.entries) > len(entity_items),
     }
@@ -266,6 +290,13 @@ def anonymize(request: AnonymizeRequest) -> JSONResponse:
                 mapping.entries[entity.key]["enabled"] = False
             except KeyError:
                 pass
+            # Mémoire globale : tout terme ignoré est automatiquement ignoré
+            # sur les documents suivants (le lexique est une couche au-dessus
+            # de la correspondance).
+            try:
+                _lexicon().add(entity)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # Matrice I/O « Document sans PII détectée » : avec un fichier en session
     # mais rien à anonymiser, le document ressort inchangé avec un avertissement
@@ -391,3 +422,44 @@ def _file_response(data: bytes, filename: str, media_type: str) -> Response:
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"
         },
     )
+
+
+# --------------------------------------------------------------------------- #
+# Lexique mémoire : termes à ne jamais anonymiser (global, tous documents)
+# --------------------------------------------------------------------------- #
+
+class LexiconAdd(BaseModel):
+    value: str = Field(min_length=1)
+    category: str = Field(default=ORGANIZATION)
+
+
+@app.get("/api/lexique")
+def lexicon_list() -> dict:
+    try:
+        return {"entries": _lexicon().all_entries()}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/lexique")
+def lexicon_add(payload: LexiconAdd) -> dict:
+    if payload.category not in CATEGORIES:
+        raise HTTPException(status_code=400, detail=f"Type d'entité inconnu : {payload.category}")
+    try:
+        added = _lexicon().add_value(payload.value.strip(), payload.category)
+        entries = _lexicon().all_entries()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {"added": added, "entries": entries}
+
+
+@app.delete("/api/lexique/{key}")
+def lexicon_delete(key: str) -> dict:
+    try:
+        removed = _lexicon().remove(key)
+        entries = _lexicon().all_entries()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if not removed:
+        raise HTTPException(status_code=404, detail="Terme non trouvé dans le lexique.")
+    return {"removed": True, "entries": entries}

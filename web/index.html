@@ -57,6 +57,10 @@
     display: inline-flex; align-items: center; gap: 6px; margin: 0 14px 8px 0;
     color: var(--accent); font-weight: 600; text-decoration: none;
   }
+  .badge.lexique-badge { background: #e6f3ea; color: var(--ok); }
+  .lex-item { list-style: none; padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .lex-item .lex-del { padding: 3px 10px; font-size: 12px; border-color: var(--muted); color: var(--muted); float: right; }
+  #lexicon-list ul { margin: 4px 0 10px; padding: 0; }
   .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #fff; border-right-color: transparent;
     border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -119,6 +123,25 @@
     </div>
     <button type="button" class="secondary" id="again-btn">Anonymiser un autre document</button>
   </div>
+
+  <div class="card hidden" id="lexicon-card">
+    <h2>Lexique mémoire · termes à ne jamais anonymiser</h2>
+    <p class="hint">Termes ignorés (ni société ni personne) : mémorisés ici, ils sont automatiquement décochés sur tous vos documents, sans re-décochage manuel.</p>
+    <div id="lexicon-list"></div>
+    <div class="add-row">
+      <input type="text" id="lex-add-value" placeholder="Terme à ne jamais anonymiser (ex. mot de marque)">
+      <select id="lex-add-category">
+        <option value="organization">Société</option>
+        <option value="person">Personne</option>
+        <option value="email">Email</option>
+        <option value="phone">Téléphone</option>
+        <option value="siren">SIREN</option>
+        <option value="siret">SIRET</option>
+        <option value="iban">IBAN</option>
+      </select>
+      <button type="button" class="secondary" id="lex-add-btn">Ajouter au lexique</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -179,13 +202,19 @@ $("upload-form").addEventListener("submit", async (e) => {
       banner(data.mapping_warning, "warn");
     } else if (data.xlsx_media_warning) {
       banner(data.xlsx_media_warning, "warn");
+    } else if (data.lexicon_warning) {
+      banner(data.lexicon_warning, "warn");
+    } else if (data.lexicon_ignored > 0) {
+      banner(data.lexicon_ignored + " entité(s) ignorée(s) automatiquement via le lexique (décochées ci-dessous).", "info");
     } else if (!data.entities.length) {
       banner("Aucune entité identifiante détectée : vous pouvez anonymiser tel quel, " +
              "le document ressortira inchangé ; ou ajoutez vos propres entités ci-dessous.", "warn");
     } else {
       banner(data.entities.length + " entité(s) détectée(s). Vérifiez la liste ci-dessous.", "info");
     }
+    refreshLexicon();
     $("review-card").classList.remove("hidden");
+    $("lexicon-card").classList.remove("hidden");
     $("result-card").classList.add("hidden");
   } catch (err) {
     banner("Erreur réseau : " + err, "error");
@@ -206,10 +235,12 @@ function renderEntities(data) {
       '<thead><tr><th>Inclure</th><th>Valeur</th><th>Type</th><th>Pseudonyme utilisé</th></tr></thead>';
     const tbody = document.createElement("tbody");
     data.entities.forEach((ent, i) => {
+      const checked = ent.in_lexicon ? "" : " checked";
       const tr = document.createElement("tr");
       tr.innerHTML =
-        '<td><input type="checkbox" class="ent-check" data-i="' + i + '" checked></td>' +
-        '<td>' + escapeHtml(ent.value) + '</td>' +
+        '<td><input type="checkbox" class="ent-check" data-i="' + i + '"' + checked + '></td>' +
+        '<td>' + escapeHtml(ent.value) +
+          (ent.in_lexicon ? ' <span class="badge lexique-badge">lexique</span>' : '') + '</td>' +
         '<td><span class="badge">' + escapeHtml(ent.label) + '</span></td>' +
         '<td><input type="text" class="ent-pseudo" data-i="' + i + '" value="' +
           escapeHtml(ent.pseudonym) + '"></td>';
@@ -307,6 +338,10 @@ $("run-btn").addEventListener("click", async () => {
       "Le document original n'a pas été modifié ; la table de correspondance reste sur votre machine.";
     $("result-card").classList.remove("hidden");
     $("result-card").scrollIntoView({ behavior: "smooth" });
+    // Les entités ignorées viennent d'être ajoutées au lexique : rafraîchir
+    // l'état global et les lignes de la revue.
+    refreshLexicon();
+    $("lexicon-card").classList.remove("hidden");
   } catch (err) {
     banner("Erreur réseau : " + err, "error");
   } finally {
@@ -322,6 +357,76 @@ $("again-btn").addEventListener("click", () => {
   $("add-value").value = "";
   banner("");
   window.scrollTo({ top: 0, behavior: "smooth" });
+});
+
+// --- Lexique mémoire -----------------------------------------------------
+let lexiconEntries = [];
+
+function annotateLexiconRows() {
+  const keys = new Set(lexiconEntries.map(e => e.key));
+  (window.currentEntities || []).forEach((ent, i) => {
+    if (!keys.has(String(ent.value).casefold())) return;
+    ent.in_lexicon = true;
+    const check = document.querySelector('.ent-check[data-i="' + i + '"]');
+    if (check && check.checked) check.checked = false;
+    const cell = check ? check.closest("tr").children[1] : document.querySelector('.ent-pseudo[data-i="' + i + '"]');
+    if (cell && !cell.querySelector(".lexique-badge")) {
+      cell.insertAdjacentHTML("beforeend", ' <span class="badge lexique-badge">lexique</span>');
+    }
+  });
+}
+
+async function refreshLexicon() {
+  try {
+    const res = await fetch("/api/lexique");
+    if (!res.ok) return;
+    const data = await res.json();
+    lexiconEntries = data.entries || [];
+    renderLexicon();
+    annotateLexiconRows();
+  } catch (err) { /* carte facultative : sans elle la revue reste utilisable */ }
+}
+
+function renderLexicon() {
+  const host = $("lexicon-list");
+  host.innerHTML = "";
+  if (!lexiconEntries.length) {
+    host.innerHTML = '<p class="hint">Lexique vide : décochez une entité dans la revue (ou ajoutez un terme ici) pour le mémoriser.</p>';
+    return;
+  }
+  host.innerHTML = "<ul>" + lexiconEntries.map(e =>
+    '<li class="lex-item">' + escapeHtml(e.value) +
+    ' <span class="badge">' + escapeHtml(e.label || e.category || "") + '</span>' +
+    ' <button type="button" class="lex-del secondary" data-key="' + escapeHtml(e.key) + '">supprimer</button></li>'
+  ).join("") + "</ul>";
+  host.querySelectorAll(".lex-del").forEach(btn => btn.addEventListener("click", async () => {
+    try {
+      const res = await fetch("/api/lexique/" + encodeURIComponent(btn.dataset.key), { method: "DELETE" });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        banner((err && err.detail) || "Suppression impossible.", "error");
+        return;
+      }
+      refreshLexicon();
+    } catch (err) { banner("Erreur réseau : " + err, "error"); }
+  }));
+}
+
+$("lex-add-btn").addEventListener("click", async () => {
+  const value = $("lex-add-value").value.trim();
+  if (!value) { banner("Saisissez le terme à mémoriser dans le lexique.", "error"); return; }
+  try {
+    const res = await fetch("/api/lexique", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value, category: $("lex-add-category").value }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) { banner((data && data.detail) || "Ajout impossible.", "error"); return; }
+    $("lex-add-value").value = "";
+    refreshLexicon();
+    banner("Terme ajouté au lexique : il sera automatiquement ignoré sur tous les documents.", "info");
+  } catch (err) { banner("Erreur réseau : " + err, "error"); }
 });
 </script>
 </body>

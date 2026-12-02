@@ -7,5 +7,9 @@ __pycache__/
 # Données locales : correspondances et documents anonymisés (ne jamais suivre)
 data/
 
+# Builds app de bureau (regénérables via Tauri/Pake)
+Anonymiseur.msi
+desktop/Anonymiseur.exe
+
 # Environnement / outils
 .env

@@ -6,8 +6,10 @@ entité chevauche plusieurs runs, le texte des runs touchés est fusionné puis
 redistribué, de sorte que la mise en forme (gras, italique, styles, couleurs)
 de tout ce qui n'est pas l'entité elle-même reste intacte.
 
-Sont parcourus : les paragraphes du corps, les cellules de tous les tableaux
-(y compris imbriqués), et les en-têtes/pieds de page de toutes les sections.
+Sont parcourus : TOUS les `w:p` de document.xml via une marche XPath complète
+(tableaux y c. imbriqués, zones de texte w:txbxContent, blocs SDT), les
+en-têtes/pieds de page de toutes les sections, et les parties annexes
+footnotes.xml / endnotes.xml / comments.xml quand le document en a.
 """
 from __future__ import annotations
 
@@ -21,20 +23,40 @@ from .mapping import Mapping
 
 DOCX_SUFFIX = ".docx"
 
+# Parties annexes susceptibles de contenir des noms en clair.
+_ANNEX_PART_SUFFIXES = ("footnotes.xml", "endnotes.xml", "comments.xml")
+
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W_NAMESPACES = {"w": _W_NS}
+
+
+def _register_annex_part_classes() -> None:
+    """Charge footnotes/endnotes/comments comme XmlPart (élément éditable).
+
+    Sans enregistrement, python-docx les traite comme parties binaires
+    génériques : ni lisibles via `.element`, ni persistées si modifiées.
+    """
+    from docx.opc.part import PartFactory, XmlPart
+
+    for suffix in _ANNEX_PART_SUFFIXES:
+        content_type = (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml."
+            + suffix.removesuffix(".xml")
+            + "+xml"
+        )
+        PartFactory.part_type_for.setdefault(content_type, XmlPart)
+
+
+_register_annex_part_classes()
+
 
 # --------------------------------------------------------------------------- #
 # Parcours des paragraphes
 # --------------------------------------------------------------------------- #
 
-def _iter_table_paragraphs(table, seen_cells: set):
-    for row in table.rows:
-        for cell in row.cells:
-            if id(cell._tc) in seen_cells:
-                continue
-            seen_cells.add(id(cell._tc))
-            yield from cell.paragraphs
-            for nested in cell.tables:
-                yield from _iter_table_paragraphs(nested, seen_cells)
+def _Paragraph_of(element) -> Paragraph:
+    """Enveloppe un élément `w:p` — seul `._p` est utilisé en aval."""
+    return Paragraph(element, None)
 
 
 def _section_containers(doc):
@@ -55,18 +77,62 @@ def _section_containers(doc):
             yield hf
 
 
+def _annex_paragraphs(doc):
+    """Paragraphes des notes de bas de page, notes de fin et commentaires."""
+    try:
+        parts = doc.part.package.iter_parts()
+    except Exception:
+        return
+    for part in parts:
+        try:
+            partname = str(part.partname)
+        except Exception:
+            continue
+        if not partname.endswith(_ANNEX_PART_SUFFIXES):
+            continue
+        element = getattr(part, "element", None)
+        if element is None:
+            continue
+        yield from element.xpath(".//w:p", namespaces=_W_NAMESPACES)
+
+
 def iter_paragraphs(doc: _Document):
-    """Tous les paragraphes : corps, tableaux, en-têtes/pieds de page."""
-    seen_cells: set = set()
-    yield from doc.paragraphs
-    for table in doc.tables:
-        yield from _iter_table_paragraphs(table, seen_cells)
+    """Tous les paragraphes : corps (tables, zones de texte, SDT…),
+    en-têtes/pieds de page, notes et commentaires.
+
+    Dédoublonné par élément lui-même (jamais par `id()`) : les proxies lxml
+    peuvent être libérés puis voir leur id réutilisé par un autre nœud, ce qui
+    sautait des paragraphes (bug d'en-tête). Le set garde les proxies vivants,
+    donc leur identité stable ; un `w:p` n'est jamais traité deux fois.
+    """
+    seen: set = set()  # proxies d'éléments gardés vivants -> hachage stable
+
+    # Corps complet : couvre tables (imbriquées comprises), zones de texte,
+    # blocs SDT (pages de garde, TOC), et tout paragraphe ailleurs.
+    for element in doc.element.body.xpath(".//w:p"):
+        if element in seen:
+            continue
+        seen.add(element)
+        yield _Paragraph_of(element)
+
+    # En-têtes/pieds : même marche XPath élément, même ensemble de dédoublage.
     for container in _section_containers(doc):
-        for paragraph in container.paragraphs:
-            yield paragraph
-        hf_cells: set = set()
-        for table in container.tables:
-            yield from _iter_table_paragraphs(table, hf_cells)
+        element = getattr(container, "_element", None)
+        if element is None:  # pas de test de vérité : faux sur élément vide (lxml)
+            element = getattr(container, "element", None)
+        if element is None:
+            continue
+        for child in element.xpath(".//w:p"):
+            if child in seen:
+                continue
+            seen.add(child)
+            yield _Paragraph_of(child)
+
+    for element in _annex_paragraphs(doc):
+        if element in seen:
+            continue
+        seen.add(element)
+        yield _Paragraph_of(element)
 
 
 def paragraph_runs(paragraph: Paragraph):

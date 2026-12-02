@@ -29,7 +29,7 @@ from anonymizer.detect import (
     detect_entities,
     find_matches,
 )
-from anonymizer.docx_anon import anonymize_docx, extract_docx_texts
+from anonymizer.docx_anon import anonymize_docx, extract_docx_texts, load_document
 from anonymizer.mapping import MODE_MASK, MODE_PSEUDONYM, Mapping, MappingStore
 from anonymizer import server as server_module
 from anonymizer.xlsx_anon import anonymize_xlsx, extract_xlsx_texts
@@ -555,6 +555,96 @@ def test_same_document_reuploaded_same_pseudonyms(client, tmp_path):
 
 # --- Correctifs revue de code ------------------------------------------------ #
 
+def _make_docx_with_textbox_and_footnote() -> bytes:
+    """Docx construit en XML brut : « AXA » en corps, zone de texte et note."""
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:v="urn:schemas-microsoft-com:vml" '
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<w:body>'
+        # Corps : AXA en gras
+        '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Assurance'
+        ' souscrite auprès de AXA chez nous.</w:t></w:r></w:p>'
+        # Zone de texte (VM L pict / txbxContent)
+        '<w:p><w:r><w:pict><v:shape><v:textbox><w:txbxContent>'
+        '<w:p><w:r><w:t>AXA dans la zone de texte.</w:t></w:r></w:p>'
+        '</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>'
+        # Note de bas de page
+        '<w:p><w:r><w:t>Corps avec note'
+        '<w:footnoteReference w:id="1"/> en bas.</w:t></w:r></w:p>'
+        '</w:body></w:document>'
+    )
+    footnotes_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:footnote w:type="separator" w:id="-1">'
+        '<w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:separator/></w:r></w:p></w:footnote>'
+        '<w:footnote w:type="continuationSeparator" w:id="0">'
+        '<w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>'
+        '<w:footnote w:id="1"><w:p><w:pPr><w:pStyle w:val="FootnoteText"/></w:pPr>'
+        '<w:r><w:t>Contrat AXA en note de bas de page.</w:t></w:r></w:p></w:footnote>'
+        '</w:footnotes>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '<Override PartName="/word/footnotes.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>'
+        '</Types>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/></Relationships>'
+    )
+    doc_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" '
+        'Target="footnotes.xml"/></Relationships>'
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", root_rels)
+        archive.writestr("word/_rels/document.xml.rels", doc_rels)
+        archive.writestr("word/document.xml", document_xml)
+        archive.writestr("word/footnotes.xml", footnotes_xml)
+    return buffer.getvalue()
+
+
+def test_docx_textbox_and_footnote_covered():
+    """« AXA » en zone de texte et note de bas de page : détecté ET remplacé."""
+    from anonymizer.docx_anon import iter_paragraphs
+
+    data = _make_docx_with_textbox_and_footnote()
+    doc = load_document(data)
+    texts = extract_docx_texts(data)  # passe par la même marche iter_paragraphs
+    assert any("AXA dans la zone de texte" in t for t in texts)
+    assert any("Contrat AXA en note de bas de page" in t for t in texts)
+    # La marche ne traite aucun w:p deux fois
+    para_ids = [id(p._p) for p in iter_paragraphs(doc)]
+    assert len(para_ids) == len(set(para_ids))
+
+    mapping = Mapping()
+    out_bytes, count = anonymize_docx(
+        data, [Entity(ORGANIZATION, "AXA")], mapping, MODE_PSEUDONYM
+    )
+    assert count == 3  # corps + zone de texte + note
+    assert mapping.entries["axa"]["pseudonym"] == "Société 1"
+    # 0 occurrence d'AXA restante (corps, zone de texte, note, doc complet)
+    assert not any("AXA" in t for t in extract_docx_texts(out_bytes))
+
+
 def test_no_pii_document_unchanged_but_downloadable(client):
     """Matrice I/O : document sans PII → inchangé + avertissement + téléchargeable."""
     content = make_empty_docx_bytes()
@@ -643,3 +733,122 @@ def test_xlsx_with_media_warns_on_upload(client):
     assert up_media.status_code == 200
     warning = up_media.json()["xlsx_media_warning"]
     assert warning and "images" in warning.lower() or "graphiques" in warning
+
+
+# --- Lexique mémoire (termes à ne jamais anonymiser) ----------------------- #
+
+def make_docx_bytes_v2() -> bytes:
+    """Autre document contenant « Jacques Dupont » (pour tester le lexique)."""
+    doc = DocxDocument()
+    doc.add_paragraph("Réunion confirmée avec Jacques Dupont ce jeudi.")
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    return buffer.getvalue()
+
+
+def test_ignored_entity_persists_in_global_lexicon(client, tmp_path):
+    """Ignorée une fois → automatiquement ignorée sur le document suivant."""
+    up1 = upload(client, make_docx_bytes(), "docA.docx")
+    sid1 = up1.json()["session_id"]
+    assert up1.json()["lexicon_ignored"] == 0
+    run = client.post(
+        "/api/anonymize",
+        json={
+            "session_id": sid1,
+            "mode": "pseudonyme",
+            "entities": [
+                {"value": "Jacques Dupont", "category": "person", "action": "ignore"},
+                {"value": "Boulangerie Martin", "category": "person", "action": "anonymize"},
+            ],
+            "additions": [],
+        },
+    )
+    assert run.status_code == 200, run.text
+    # La valeur ignorée reste EN CLAIR dans le document anonymisé
+    clear_text = "\n".join(extract_docx_texts(client.get(run.json()["download_url"]).content))
+    assert "Jacques Dupont" in clear_text
+    assert "Boulangerie Martin" not in clear_text
+
+    # Lexique persisté sur disque, GLOBAL (un seul lexicon.json)
+    assert (tmp_path / "lexicon.json").exists()
+    entries = client.get("/api/lexique").json()["entries"]
+    assert len(entries) == 1 and entries[0]["value"] == "Jacques Dupont"
+
+    # Nouvelle session, AUTRE document, même valeur → ignorée par défaut
+    up2 = upload(client, make_docx_bytes_v2(), "docB.docx")
+    assert up2.status_code == 200, up2.text
+    data2 = up2.json()
+    assert data2["lexicon_ignored"] == 1
+    jacques = [e for e in data2["entities"] if e["value"] == "Jacques Dupont"]
+    assert len(jacques) == 1
+    assert jacques[0]["action"] == "ignore"
+    assert jacques[0]["in_lexicon"] is True
+
+
+def test_reanonymized_document_keeps_ignored_value_clear(client):
+    """Document re-anonymisé : la valeur ignorée reste en clair."""
+    up = upload(client, make_docx_bytes(), "docA.docx")
+    sid = up.json()["session_id"]
+    entities = [{"value": e["value"], "category": e["category"],
+                 "action": "ignore" if e["value"] == "Jacques Dupont" else "anonymize"}
+                for e in up.json()["entities"]]
+    run = client.post("/api/anonymize",
+                      json={"session_id": sid, "mode": "pseudonyme", "entities": entities,
+                            "additions": []})
+    assert run.status_code == 200
+    text = "\n".join(extract_docx_texts(client.get(run.json()["download_url"]).content))
+    assert "Jacques Dupont" in text
+    assert "Personne 2" not in text or "Personne 1" not in text  # pas de pseudo pour l'ignorée
+
+
+def test_lexicon_endpoints_crud(client):
+    # POST : ajout avec catégorie par défaut (organization) et explicite
+    r1 = client.post("/api/lexique", json={"value": "AXA"})
+    assert r1.status_code == 200
+    assert r1.json()["added"] is True
+    r2 = client.post("/api/lexique", json={"value": "Marie Lemoine", "category": "person"})
+    assert r2.status_code == 200
+    # POST doublon → added False, pas de crash ; insensible à la casse
+    r3 = client.post("/api/lexique", json={"value": "axa"})
+    assert r3.json()["added"] is False
+
+    # GET : liste triée avec clé casefold
+    entries = client.get("/api/lexique").json()["entries"]
+    keys = [e["key"] for e in entries]
+    assert keys == ["axa", "marie lemoine"]
+    assert all({"value", "category", "added_at"} <= set(e) for e in entries)
+
+    # DELETE : retrait
+    r4 = client.delete("/api/lexique/axa")
+    assert r4.status_code == 200 and r4.json()["removed"] is True
+    assert client.get("/api/lexique").json()["entries"][0]["key"] == "marie lemoine"
+
+    # Erreurs claires : clé inconnue → 404, catégorie inconnue → 400
+    assert client.delete("/api/lexique/axa").status_code == 404
+    assert client.post(
+        "/api/lexique", json={"value": "X", "category": "nimporte"}
+    ).status_code == 400
+
+    # Le lexique s'applique ensuite : AXA est de retour → en lexique
+    client.post("/api/lexique", json={"value": "AXA"})
+    doc = DocxDocument()
+    doc.add_paragraph("Contrat signé avec AXA rapidement.")
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    up = upload(client, buffer.getvalue(), "axa.docx")
+    assert up.json()["lexicon_ignored"] == 1
+
+
+def test_corrupt_lexicon_shows_visible_warning(client, tmp_path):
+    """Lexique illisible → avertissement visible, détection/déroulement normaux."""
+    (tmp_path).mkdir(parents=True, exist_ok=True)
+    (tmp_path / "lexicon.json").write_text("{ pas du json ]", encoding="utf-8")
+    up = upload(client, make_docx_bytes_v2(), "docB.docx")
+    assert up.status_code == 200, up.text
+    data = up.json()
+    assert data["lexicon_warning"] and "illisible" in data["lexicon_warning"]
+    assert data["lexicon_ignored"] == 0
+    assert any(e["value"] == "Jacques Dupont" for e in data["entities"])
+    # POST /api/lexique répare le fichier et fonctionne ensuite
+    assert client.post("/api/lexique", json={"value": "Jacques Dupont",
+                                             "category": "person"}).status_code == 200
