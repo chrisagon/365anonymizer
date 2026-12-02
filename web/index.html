@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anonymiseur Word/Excel</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --card: #ffffff; --ink: #1f2430; --muted: #667085;
+    --accent: #2757c4; --accent-soft: #e8eefc; --ok: #1a7f4b; --warn: #b26a00;
+    --error-bg: #fdecec; --error-ink: #9b1c1c; --border: #dfe3ea;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px 16px 64px; font: 15px/1.5 system-ui, "Segoe UI", sans-serif;
+    background: var(--bg); color: var(--ink);
+  }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 20px; margin-bottom: 16px;
+  }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  .drop {
+    border: 2px dashed var(--border); border-radius: 10px; padding: 22px;
+    text-align: center; color: var(--muted); cursor: pointer;
+  }
+  .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  input[type="file"] { margin-top: 10px; }
+  .banner { display: none; margin-bottom: 16px; padding: 10px 14px; border-radius: 8px; font-size: 14px; }
+  .banner.error { display: block; background: var(--error-bg); color: var(--error-ink); }
+  .banner.warn { display: block; background: #fff6e0; color: var(--warn); }
+  .banner.info { display: block; background: var(--accent-soft); color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+  td input[type="text"] { width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px;
+    background: var(--accent-soft); color: var(--accent); white-space: nowrap;
+  }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  button {
+    font: inherit; padding: 9px 16px; border-radius: 8px; border: 1px solid var(--accent);
+    background: var(--accent); color: #fff; cursor: pointer;
+  }
+  button.secondary { background: #fff; color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .modes label { margin-right: 18px; }
+  .hint { color: var(--muted); font-size: 13px; }
+  .hidden { display: none; }
+  .add-row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .add-row input, .add-row select { padding: 7px 10px; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+  .results a {
+    display: inline-flex; align-items: center; gap: 6px; margin: 0 14px 8px 0;
+    color: var(--accent); font-weight: 600; text-decoration: none;
+  }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #fff; border-right-color: transparent;
+    border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Anonymiseur Word &amp; Excel</h1>
+  <p class="sub">Traitement 100&nbsp;% local — vos documents et la table de correspondance ne quittent jamais votre machine.</p>
+
+  <div id="banner" class="banner"></div>
+
+  <div class="card" id="upload-card">
+    <h2>1 · Choisir un document</h2>
+    <form id="upload-form">
+      <div class="drop" id="drop">
+        Glissez un fichier .docx ou .xlsx ici, ou
+        <input type="file" id="file-input" accept=".docx,.xlsx" required>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <button type="submit" id="upload-btn">Analyser le document</button>
+        <span class="hint" id="file-label">Aucun fichier sélectionné</span>
+      </div>
+    </form>
+  </div>
+
+  <div class="card hidden" id="review-card">
+    <h2>2 · Revoir les entités détectées</h2>
+    <p class="hint">Décochez ce qui doit rester en l'état ; ajustez librement les pseudonymes ; ajoutez ce que la détection a manqué.</p>
+    <div id="entities-list"></div>
+    <div class="add-row">
+      <input type="text" id="add-value" placeholder="Valeur à anonymiser (ex. nom manqué)">
+      <select id="add-category">
+        <option value="person">Personne</option>
+        <option value="organization">Société</option>
+        <option value="email">Email</option>
+        <option value="phone">Téléphone</option>
+        <option value="siren">SIREN</option>
+        <option value="siret">SIRET</option>
+        <option value="iban">IBAN</option>
+      </select>
+      <button type="button" class="secondary" id="add-btn">Ajouter</button>
+    </div>
+    <h2 style="margin-top:22px">3 · Mode d'anonymisation</h2>
+    <div class="modes">
+      <label><input type="radio" name="mode" value="pseudonyme" checked> Pseudonymes cohérents (« Personne 1 »)</label>
+      <label><input type="radio" name="mode" value="masquage"> Masquage (« [PERSONNE] »)</label>
+    </div>
+    <button type="button" id="run-btn" style="margin-top:14px">4 · Anonymiser et télécharger</button>
+    <span id="run-state" class="hint" style="margin-left:10px"></span>
+  </div>
+
+  <div class="card hidden results" id="result-card">
+    <h2>Document anonymisé</h2>
+    <p id="result-summary"></p>
+    <div class="row">
+      <a id="dl-doc" href="#">⬇ Télécharger le document anonymisé</a>
+      <a id="dl-json" href="#">⬇ Correspondance (.json)</a>
+      <a id="dl-csv" href="#">⬇ Correspondance (.csv)</a>
+    </div>
+    <button type="button" class="secondary" id="again-btn">Anonymiser un autre document</button>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const sessionId = { value: null };
+
+function banner(msg, kind) {
+  const el = $("banner");
+  el.className = "banner " + (kind || "");
+  el.textContent = msg || "";
+}
+function setLoading(btn, on, label) {
+  btn.disabled = on;
+  $("run-state").textContent = label || "";
+}
+
+// --- Upload ------------------------------------------------------------
+$("file-input").addEventListener("change", () => {
+  const f = $("file-input").files[0];
+  $("file-label").textContent = f ? f.name : "Aucun fichier sélectionné";
+});
+const drop = $("drop");
+["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.add("over");
+}));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.remove("over");
+}));
+drop.addEventListener("drop", e => {
+  const dt = e.dataTransfer;
+  if (dt.files.length) {
+    $("file-input").files = dt.files;
+    $("file-label").textContent = dt.files[0].name;
+  }
+});
+
+$("upload-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const file = $("file-input").files[0];
+  if (!file) { banner("Choisissez d'abord un fichier .docx ou .xlsx.", "error"); return; }
+  banner("");
+  setLoading($("upload-btn"), true, "Analyse en cours…");
+  try {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const res = await fetch("/api/upload", { method: "POST", body: form });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      banner((data && data.detail) || "Échec de l'analyse du document.", "error");
+      return;
+    }
+    sessionId.value = data.session_id;
+    renderEntities(data);
+    if (data.nlp_status && data.nlp_status.indexOf("indisponible") !== -1) {
+      banner("Attention : le modèle NER local est indisponible (" + data.nlp_status +
+             "). Seules les PII structurées sont détectées.", "warn");
+    } else if (data.mapping_warning) {
+      banner(data.mapping_warning, "warn");
+    } else if (data.xlsx_media_warning) {
+      banner(data.xlsx_media_warning, "warn");
+    } else if (!data.entities.length) {
+      banner("Aucune entité identifiante détectée : vous pouvez anonymiser tel quel, " +
+             "le document ressortira inchangé ; ou ajoutez vos propres entités ci-dessous.", "warn");
+    } else {
+      banner(data.entities.length + " entité(s) détectée(s). Vérifiez la liste ci-dessous.", "info");
+    }
+    $("review-card").classList.remove("hidden");
+    $("result-card").classList.add("hidden");
+  } catch (err) {
+    banner("Erreur réseau : " + err, "error");
+  } finally {
+    setLoading($("upload-btn"), false, "");
+  }
+});
+
+// --- Revue des entités -------------------------------------------------
+function renderEntities(data) {
+  const host = $("entities-list");
+  host.innerHTML = "";
+  if (!data.entities.length) {
+    host.innerHTML = '<p class="hint">Aucune entité détectée dans ce document.</p>';
+  } else {
+    const table = document.createElement("table");
+    table.innerHTML =
+      '<thead><tr><th>Inclure</th><th>Valeur</th><th>Type</th><th>Pseudonyme utilisé</th></tr></thead>';
+    const tbody = document.createElement("tbody");
+    data.entities.forEach((ent, i) => {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        '<td><input type="checkbox" class="ent-check" data-i="' + i + '" checked></td>' +
+        '<td>' + escapeHtml(ent.value) + '</td>' +
+        '<td><span class="badge">' + escapeHtml(ent.label) + '</span></td>' +
+        '<td><input type="text" class="ent-pseudo" data-i="' + i + '" value="' +
+          escapeHtml(ent.pseudonym) + '"></td>';
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    host.appendChild(table);
+  }
+  window.currentEntities = data.entities;
+}
+
+function escapeHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+function collectPayload() {
+  const entities = [];
+  (window.currentEntities || []).forEach((ent, i) => {
+    // La ligne de l'entité n'est pas forcément rendue (entité ajoutée alors
+    // qu'aucune table n'existait) : défaut = inclure.
+    const check = document.querySelector('.ent-check[data-i="' + i + '"]');
+    const pseudoInput = document.querySelector('.ent-pseudo[data-i="' + i + '"]');
+    entities.push({
+      value: ent.value,
+      category: ent.category,
+      action: check && !check.checked ? "ignore" : "anonymize",
+      pseudonym: pseudoInput && pseudoInput.value ? pseudoInput.value : ent.pseudonym,
+    });
+  });
+  const additions = [];
+  const addValue = $("add-value").value.trim();
+  if (addValue) additions.push({ value: addValue, category: $("add-category").value });
+  const mode = document.querySelector('input[name="mode"]:checked').value;
+  return { session_id: sessionId.value, mode, entities, additions };
+}
+
+$("add-btn").addEventListener("click", () => {
+  const value = $("add-value").value.trim();
+  if (!value) { banner("Saisissez la valeur à ajouter.", "error"); return; }
+  const label = $("add-category").selectedOptions[0].textContent;
+  window.currentEntities = window.currentEntities || [];
+  window.currentEntities.push({
+    value, category: $("add-category").value, label, pseudonym: "", action: "anonymize",
+  });
+  // Rendre la ligne même si aucune entité n'avait été détectée : créer la
+  // table paresseusement, sinon l'entité ajoutée serait perdue.
+  let table = document.querySelector("#entities-list table");
+  if (!table) {
+    table = document.createElement("table");
+    table.innerHTML =
+      '<thead><tr><th>Inclure</th><th>Valeur</th><th>Type</th><th>Pseudonyme utilisé</th></tr></thead>';
+    table.appendChild(document.createElement("tbody"));
+    $("entities-list").innerHTML = "";  // retire le message « Aucune entité »
+    $("entities-list").appendChild(table);
+  }
+  const tbody = table.querySelector("tbody");
+  const i = window.currentEntities.length - 1;
+  const tr = document.createElement("tr");
+  tr.innerHTML =
+    '<td><input type="checkbox" class="ent-check" data-i="' + i + '" checked></td>' +
+    '<td>' + escapeHtml(value) + '</td>' +
+    '<td><span class="badge">' + escapeHtml(label) + '</span></td>' +
+    '<td><input type="text" class="ent-pseudo" data-i="' + i + '" placeholder="auto"></td>';
+  tbody.appendChild(tr);
+  $("add-value").value = "";
+  banner("Entité ajoutée à la revue.", "info");
+});
+
+// --- Anonymisation -----------------------------------------------------
+$("run-btn").addEventListener("click", async () => {
+  banner("");
+  setLoading($("run-btn"), true, "Anonymisation en cours…");
+  try {
+    const res = await fetch("/api/anonymize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectPayload()),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      banner((data && data.detail) || "Échec de l'anonymisation.", "error");
+      return;
+    }
+    if (data.warning) banner(data.warning, "warn");
+    else if (data.xlsx_media_warning) banner(data.xlsx_media_warning, "warn");
+    else banner("Anonymisation terminée.", "info");
+    $("dl-doc").href = data.download_url;
+    $("dl-json").href = data.mapping_url;
+    $("dl-csv").href = data.mapping_csv_url;
+    $("result-summary").textContent =
+      data.replacements + " remplacement(s) effectué(s) dans « " + data.output_name + " ». " +
+      (data.warning ? data.warning + " " : "") +
+      "Le document original n'a pas été modifié ; la table de correspondance reste sur votre machine.";
+    $("result-card").classList.remove("hidden");
+    $("result-card").scrollIntoView({ behavior: "smooth" });
+  } catch (err) {
+    banner("Erreur réseau : " + err, "error");
+  } finally {
+    setLoading($("run-btn"), false, "");
+  }
+});
+
+$("again-btn").addEventListener("click", () => {
+  $("review-card").classList.add("hidden");
+  $("result-card").classList.add("hidden");
+  $("file-input").value = "";
+  $("file-label").textContent = "Aucun fichier sélectionné";
+  $("add-value").value = "";
+  banner("");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
+</script>
+</body>
+</html>

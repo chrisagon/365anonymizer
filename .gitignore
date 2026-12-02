@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Données locales : correspondances et documents anonymisés (ne jamais suivre)
+data/
+
+# Environnement / outils
+.env
